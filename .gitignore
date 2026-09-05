@@ -58,3 +58,6 @@ nunit-*.xml
 
 # Visual studio community edition
 .vs/
+
+# User-specific files
+appsettings.local.json

@@ -4,6 +4,9 @@ using System.Text.Json;
 using System.Runtime.CompilerServices;
 using System.Buffers.Text;
 using System.Globalization;
+using MQTTnet;
+using MQTTnet.Client;
+using Microsoft.Extensions.Configuration;
 
 namespace HeatAlert
 {
@@ -11,25 +14,9 @@ namespace HeatAlert
         static async Task Main(string[] args) {
             WbgtApiClient apiClient = new WbgtApiClient();
             WbgtCsvParser csvParser = new WbgtCsvParser();
+            WbgtMqttListener listener = new WbgtMqttListener(apiClient, csvParser);
 
-            try {
-                string latestFilename = await apiClient.GetLatestFilenameAsync();
-                string downloadUrl = await apiClient.GetDownloadUrlAsync(latestFilename);
-                string csvContent = await apiClient.DownloadCsvAsync(downloadUrl);
-                List<WbgtMeasurement> measurements = csvParser.ParseCsv(csvContent);
-
-                foreach (WbgtMeasurement m in measurements)
-                {
-                    Console.WriteLine($"Station {m.Station}: WBGT={m.Wbgt:F1}°C, Hittekracht={m.HeatForce}");
-                }
-
-                Console.ReadLine();
-            } catch (Exception ex)
-            {
-                Console.WriteLine("Fout bij het ophalen van bestand: " + ex.Message);
-                Console.ReadLine();
-                throw;
-            }
+            await listener.StartListeningAsync();
         }
     }
 
@@ -47,37 +34,10 @@ namespace HeatAlert
             client.DefaultRequestHeaders.Add("Authorization", apiKey);
         }
 
-        public async Task<string> GetLatestFilenameAsync() {
-            try {
-                string url = this.baseUrl + "?maxKeys=1&orderBy=created&sorting=desc";
-                HttpResponseMessage response = await this.client.GetAsync(url);
-
-                // gooit een exception als statuscode 4xx of 5xx is
-                response.EnsureSuccessStatusCode();
-
-                string content = await response.Content.ReadAsStringAsync();
-                string filename = JsonSerializer.Deserialize<WbgtResponse>(content)?.files?[0]?.filename
-                                  ?? throw new Exception("Geen bestandsnaam gevonden in response");
-                return filename;
-            }
-            catch (HttpRequestException ex) {
-                Console.WriteLine($"Netwerkfout: {ex.Message}");
-                throw; // gooi de exception door zodat Main hem kan afvangen
-            }
-            catch (Exception ex) {
-                Console.WriteLine($"Fout bij ophalen bestandsnaam: {ex.Message}");
-                throw;
-            }
-        }
-
-        public async Task<string> GetDownloadUrlAsync(string filename) {
-            // bouw de URL op met de filename
-
-            string url = this.baseUrl + $"/{filename}/url";
-
+        public async Task<string> GetDownloadUrlFromApiUrlAsync(string apiUrl) {
             try {
                 // doe een GET request
-                HttpResponseMessage response = await this.client.GetAsync(url);
+                HttpResponseMessage response = await this.client.GetAsync(apiUrl);
                 string content = await response.Content.ReadAsStringAsync();
 
                 string downloadUrl = JsonSerializer.Deserialize<WbgtDownloadUrlResponse>(content).temporaryDownloadUrl ?? "downloadUrl not found";
@@ -91,7 +51,6 @@ namespace HeatAlert
                 Console.WriteLine($"Fout bij ophalen downloadlink: {ex.Message}");
                 throw;
             }
-
         }
 
         public async Task<string> DownloadCsvAsync(string downloadUrl)
@@ -182,5 +141,87 @@ namespace HeatAlert
         public double Lon { get; init; }
         public double Wbgt { get; init; }
         public int? HeatForce { get; init; }  // nullable want buitenlandse stations hebben geen waarde
+    }
+
+    public class WbgtMqttListener
+    {
+        private readonly WbgtApiClient _apiClient;
+        private readonly WbgtCsvParser _csvParser;
+
+        private string apiKey;
+
+        public WbgtMqttListener(WbgtApiClient apiClient, WbgtCsvParser csvParser) {
+
+            _apiClient = apiClient;
+            _csvParser = csvParser;
+
+            var config = new ConfigurationBuilder()
+                .AddJsonFile("appsettings.local.json", optional: true)
+                .Build();
+
+            apiKey = config["Knmi:ApiKey"] ?? throw new Exception("API key niet gevonden");
+        }
+
+        public async Task StartListeningAsync()
+        {
+            var mqttFactory = new MqttFactory();
+            var mqttClient = mqttFactory.CreateMqttClient();
+
+            var options = new MqttClientOptionsBuilder()
+                .WithWebSocketServer(o => o.WithUri("wss://mqtt.dataplatform.knmi.nl:443/mqtt"))
+                .WithProtocolVersion(MQTTnet.Formatter.MqttProtocolVersion.V500)
+                .WithCredentials("", this.apiKey)
+                .WithClientId(Guid.NewGuid().ToString())
+                .WithSessionExpiryInterval(24 * 60 * 60)
+                .WithCleanSession(false)
+                .WithTlsOptions(o => o.UseTls())
+                .Build();
+
+            mqttClient.ApplicationMessageReceivedAsync += OnMessageReceived;
+
+            await mqttClient.ConnectAsync(options);
+
+            await mqttClient.SubscribeAsync("dataplatform/file/v1/wet_bulb_globe_temperature/3.0/created");
+
+            Console.WriteLine("Luisteren naar KNMI updates...");
+
+            Console.ReadLine();
+        }
+
+        private async Task OnMessageReceived(MqttApplicationMessageReceivedEventArgs e)
+        {
+            try
+            {
+                string payload = e.ApplicationMessage.ConvertPayloadToString();
+
+                MqttMessage? message = JsonSerializer.Deserialize<MqttMessage>(payload);
+                MqttMessageData data = message?.data ?? throw new Exception("Geen data in MQTT bericht");
+
+                string downloadUrl = await _apiClient.GetDownloadUrlFromApiUrlAsync(data.url!);
+                string csvContent = await _apiClient.DownloadCsvAsync(downloadUrl);
+                List<WbgtMeasurement> measurements = _csvParser.ParseCsv(csvContent);
+
+                Console.WriteLine($"\n=== Nieuwe meting: {data.filename} ===");
+                foreach (WbgtMeasurement m in measurements)
+                {
+                    Console.WriteLine($"Station {m.Station}: WBGT={m.Wbgt:F1}°C, Hittekracht={m.HeatForce}");
+                }
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"Fout bij verwerken bericht: {ex.Message}");
+            }
+        }
+    }
+
+    public record MqttMessageData
+    {
+        public string? filename { get; init; }
+        public string? url { get; init; }
+    }
+
+    public record MqttMessage
+    {
+        public MqttMessageData? data { get; init; }
     }
 }
